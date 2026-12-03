@@ -1,7 +1,7 @@
 """Mykolaiv region power outage schedule sensors."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import ClassVar
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
@@ -12,18 +12,16 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 import homeassistant.util.dt as dt_util
 
 from . import EnergyMkConfigEntry
-from .const import DOMAIN, QUEUE_NAMES, SLOT_MINUTES
+from .const import DOMAIN, QUEUE_NAMES
 from .coordinator import (
     CONFIRMED_OUTAGE_TYPES,
+    OUTAGE_TYPES,
     EnergyMkCoordinator,
     floor_to_slot,
     next_block_start,
     outage_block_end,
+    slot_windows,
 )
-
-
-def _dt_to_local_hm(utc: datetime) -> str:
-    return dt_util.as_local(utc).strftime("%H:%M")
 
 
 async def async_setup_entry(
@@ -78,38 +76,13 @@ class EnergyMkStatusSensor(EnergyMkEntity):
 
     @property
     def extra_state_attributes(self) -> dict:
-        slot_map: dict[datetime, str] = self.coordinator.data or {}
-        windows: list[dict] = []
-        if slot_map:
-            sorted_dts = sorted(slot_map.keys())
-            window_start = window_type = prev_dt = None
-            slot_dur = timedelta(minutes=SLOT_MINUTES)
-            for slot_dt in sorted_dts:
-                slot_type = slot_map[slot_dt]
-                if window_start is None:
-                    window_start, window_type, prev_dt = slot_dt, slot_type, slot_dt
-                elif slot_dt == prev_dt + slot_dur and slot_type == window_type:
-                    prev_dt = slot_dt
-                else:
-                    windows.append(
-                        {
-                            "start": _dt_to_local_hm(window_start),
-                            "end": _dt_to_local_hm(prev_dt + slot_dur),
-                            "type": window_type,
-                        }
-                    )
-                    window_start, window_type, prev_dt = slot_dt, slot_type, slot_dt
-            if window_start is not None:
-                windows.append(
-                    {
-                        "start": _dt_to_local_hm(window_start),
-                        "end": _dt_to_local_hm(prev_dt + slot_dur),
-                        "type": window_type,
-                    }
-                )
+        revision = self.coordinator.revision_at
         return {
-            "schedule": windows,
+            "schedule": slot_windows(self.coordinator.data or {}),
             "queue": self.coordinator.queue_id,
+            "schedule_updated_at": dt_util.as_local(revision).isoformat()
+            if revision
+            else None,
         }
 
 
@@ -155,7 +128,13 @@ class EnergyMkNextRestorationSensor(EnergyMkEntity):
 
 
 class EnergyMkNextProbableOutageSensor(EnergyMkEntity):
-    """Start of the next possible (PROBABLY_OFF) block."""
+    """Start of the next possible (PROBABLY_OFF) block that follows power.
+
+    A PROBABLY_OFF run right after an OFF/SURE_OFF slot only extends that
+    outage (and is already counted in next_restoration), so it is skipped:
+    otherwise during an outage this read "possible outage in 1 h" while the
+    power was already off.
+    """
 
     _attr_icon = "mdi:clock-question-outline"
     _attr_device_class = SensorDeviceClass.TIMESTAMP
@@ -166,4 +145,6 @@ class EnergyMkNextProbableOutageSensor(EnergyMkEntity):
     @property
     def native_value(self) -> datetime | None:
         slot_map: dict[datetime, str] = self.coordinator.data or {}
-        return next_block_start(slot_map, dt_util.utcnow(), ("PROBABLY_OFF",))
+        return next_block_start(
+            slot_map, dt_util.utcnow(), ("PROBABLY_OFF",), OUTAGE_TYPES
+        )

@@ -50,6 +50,7 @@ Current slot state. States: `ON` · `OFF` · `SURE_OFF` · `PROBABLY_OFF`
 |-----------|-------------|
 | `schedule` | List of outage windows `{start, end, type}` (local `HH:MM`) |
 | `queue` | Configured queue ID |
+| `schedule_updated_at` | When the operator last published the current schedule (newest slot `updated_at`) |
 
 ### `sensor.energy_mk_<queue>_next_outage`
 
@@ -61,7 +62,7 @@ Timestamp when power returns: the end of the current outage while one is in prog
 
 ### `sensor.energy_mk_<queue>_next_probable_outage`
 
-Start of the next `PROBABLY_OFF` block.
+Start of the next `PROBABLY_OFF` block that follows power. A `PROBABLY_OFF` run right after a confirmed outage is the tail of that outage (already counted in `next_restoration`) and is skipped.
 
 ## Events
 
@@ -70,6 +71,7 @@ Start of the next `PROBABLY_OFF` block.
 | `energy_mk_outage_warning` | `queue`, `minutes_before`, `type`, `outage_at` | At each configured lead time before the next outage |
 | `energy_mk_outage_started` | `queue`, `state`, `restoration_at` | When the current slot turns `OFF`/`SURE_OFF`/`PROBABLY_OFF` |
 | `energy_mk_power_restored` | `queue` | When the current slot turns back `ON` |
+| `energy_mk_schedule_changed` | `queue`, `old`, `new`, `revision_at` | When the operator re-publishes today's schedule and the rest of the day changed for this queue. `old`/`new` are window lists like the `schedule` attribute, from the current slot on |
 
 Example automation trigger:
 

@@ -9,6 +9,7 @@ import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.event import async_track_point_in_time
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 import homeassistant.util.dt as dt_util
 
@@ -24,7 +25,9 @@ from .const import (
     EVENT_OUTAGE_STARTED,
     EVENT_OUTAGE_WARNING,
     EVENT_POWER_RESTORED,
+    EVENT_SCHEDULE_CHANGED,
     SLOT_MINUTES,
+    STORAGE_VERSION,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -36,6 +39,19 @@ REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=15)
 CONFIRMED_OUTAGE_TYPES = ("OFF", "SURE_OFF")
 OUTAGE_TYPES = (*CONFIRMED_OUTAGE_TYPES, "PROBABLY_OFF")
 KNOWN_TYPES = ("ON", *OUTAGE_TYPES)
+
+
+def _parse_utc(value) -> datetime | None:
+    """Parse an API/stored ISO timestamp ("...Z" allowed) to an aware UTC datetime."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt_util.UTC)
+    return dt_util.as_utc(parsed)
 
 
 def entry_option(entry: ConfigEntry, key: str, default):
@@ -55,19 +71,60 @@ def next_block_start(
     slot_map: dict[datetime, str],
     after_utc: datetime,
     types: tuple[str, ...],
+    continues: tuple[str, ...] | None = None,
 ) -> datetime | None:
     """Return the start of the earliest block of *types* beginning after *after_utc*.
 
-    A block starts at a slot of *types* whose preceding slot is not of *types*,
-    so the remaining slots of a block already in progress are skipped.
+    A block starts at a slot of *types* whose preceding slot is not of
+    *continues* (default: *types*), so the remaining slots of a block already
+    in progress are skipped. Pass a wider *continues* to also skip runs that
+    only extend another kind of block, e.g. a PROBABLY_OFF tail of an OFF block.
     """
     slot_dur = timedelta(minutes=SLOT_MINUTES)
+    boundary = types if continues is None else continues
     candidates = [
         dt
         for dt, t in slot_map.items()
-        if dt > after_utc and t in types and slot_map.get(dt - slot_dur) not in types
+        if dt > after_utc and t in types and slot_map.get(dt - slot_dur) not in boundary
     ]
     return min(candidates) if candidates else None
+
+
+def slot_windows(
+    slot_map: dict[datetime, str], start_utc: datetime | None = None
+) -> list[dict]:
+    """Merge consecutive slots of one type into ``{start, end, type}`` windows.
+
+    Times are local ``HH:MM``. With *start_utc*, slots before it are left out.
+    """
+    slot_dur = timedelta(minutes=SLOT_MINUTES)
+    windows: list[dict] = []
+    window_start = window_type = prev_dt = None
+
+    def _close() -> None:
+        windows.append(
+            {
+                "start": dt_util.as_local(window_start).strftime("%H:%M"),
+                "end": dt_util.as_local(prev_dt + slot_dur).strftime("%H:%M"),
+                "type": window_type,
+            }
+        )
+
+    for slot_dt in sorted(slot_map):
+        if start_utc is not None and slot_dt < start_utc:
+            continue
+        slot_type = slot_map[slot_dt]
+        if window_start is not None and (
+            slot_dt != prev_dt + slot_dur or slot_type != window_type
+        ):
+            _close()
+            window_start = None
+        if window_start is None:
+            window_start, window_type = slot_dt, slot_type
+        prev_dt = slot_dt
+    if window_start is not None:
+        _close()
+    return windows
 
 
 def outage_block_end(slot_map: dict[datetime, str], outage_start: datetime) -> datetime:
@@ -104,6 +161,28 @@ class EnergyMkCoordinator(DataUpdateCoordinator[dict[datetime, str]]):
         self._boundary_unsub: CALLBACK_TYPE | None = None
         self._warning_unsubs: list[CALLBACK_TYPE] = []
         self._unknown_types_logged: set[str] = set()
+        # Last published version of this queue's schedule, kept across restarts
+        # so a mid-day re-publication can be diffed (the API keeps no history).
+        self._store: Store[dict] = Store(
+            hass, STORAGE_VERSION, f"{DOMAIN}.queue_{self.queue_id}"
+        )
+        self._stored: dict | None = None
+        self.revision_at: datetime | None = None
+
+    async def _async_setup(self) -> None:
+        """Load the last stored schedule version before the first refresh."""
+        self._stored = await self._store.async_load()
+        if self._stored:
+            self.revision_at = _parse_utc(self._stored.get("revision"))
+
+    def _stored_slot_map(self) -> dict[datetime, str]:
+        if not self._stored:
+            return {}
+        return {
+            dt: t
+            for key, t in self._stored.get("slots", {}).items()
+            if (dt := _parse_utc(key)) is not None
+        }
 
     async def _async_update_data(self) -> dict[datetime, str]:
         try:
@@ -114,18 +193,29 @@ class EnergyMkCoordinator(DataUpdateCoordinator[dict[datetime, str]]):
             # The published schedule extends hours ahead; while cached slots
             # still cover the future, keep serving them instead of flipping
             # all entities to unavailable on a transient API failure.
+            # After a restart self.data is empty: fall back to the stored copy.
             now_utc = dt_util.utcnow()
-            if self.data and max(self.data) + timedelta(minutes=SLOT_MINUTES) > now_utc:
+            cached = self.data or self._stored_slot_map()
+            if cached and max(cached) + timedelta(minutes=SLOT_MINUTES) > now_utc:
                 _LOGGER.warning(
                     "energy_mk: API fetch failed (%s); serving cached schedule", err
                 )
-                return self.data
+                return cached
             raise UpdateFailed(f"Error fetching energy_mk schedule: {err}") from err
 
         # Keyed by absolute UTC slot start time to avoid collisions across schedules
         # that share the same 1-48 time_series_id numbering.
         slot_map: dict[datetime, str] = {}
         schedules = data if isinstance(data, list) else data.get("schedules", [])
+        schedule_ids = sorted(str(s.get("id")) for s in schedules)
+        # The operator re-publishes a whole day at once (all slots recreated),
+        # so the newest updated_at of any slot is the schedule's revision time.
+        revision: datetime | None = None
+        for schedule in schedules:
+            for slot in schedule.get("series", []):
+                stamp = _parse_utc(slot.get("updated_at") or slot.get("created_at"))
+                if stamp is not None and (revision is None or stamp > revision):
+                    revision = stamp
         for schedule in schedules:
             from_str = schedule.get("from", "")
             try:
@@ -162,7 +252,56 @@ class EnergyMkCoordinator(DataUpdateCoordinator[dict[datetime, str]]):
                         existing,
                         slot_type,
                     )
+        await self._async_track_revision(slot_map, schedule_ids, revision)
         return slot_map
+
+    async def _async_track_revision(
+        self,
+        slot_map: dict[datetime, str],
+        schedule_ids: list[str],
+        revision: datetime | None,
+    ) -> None:
+        """Diff against the stored version, fire schedule_changed, store the new one.
+
+        Only the rest of the same schedule (same ids, from the current slot on)
+        is compared: a new day is not a change, and edits to past slots don't
+        matter. No event on the very first fetch (nothing to compare with).
+        """
+        prev = self._stored
+        if prev and prev.get("schedule_ids") == schedule_ids:
+            now_slot = floor_to_slot(dt_util.utcnow())
+            old_map = self._stored_slot_map()
+            old_rest = {dt: t for dt, t in old_map.items() if dt >= now_slot}
+            new_rest = {dt: t for dt, t in slot_map.items() if dt >= now_slot}
+            if old_rest != new_rest:
+                old_windows = slot_windows(old_map, now_slot)
+                new_windows = slot_windows(slot_map, now_slot)
+                _LOGGER.info(
+                    "energy_mk: queue %s schedule changed: %s -> %s",
+                    self.queue_id,
+                    old_windows,
+                    new_windows,
+                )
+                self.hass.bus.async_fire(
+                    EVENT_SCHEDULE_CHANGED,
+                    {
+                        "queue": self.queue_id,
+                        "old": old_windows,
+                        "new": new_windows,
+                        "revision_at": dt_util.as_local(revision).isoformat()
+                        if revision
+                        else None,
+                    },
+                )
+        new = {
+            "schedule_ids": schedule_ids,
+            "revision": revision.isoformat() if revision else None,
+            "slots": {dt.isoformat(): t for dt, t in sorted(slot_map.items())},
+        }
+        if new != prev:
+            self._stored = new
+            await self._store.async_save(new)
+        self.revision_at = revision
 
     def current_state(self) -> str:
         """Return the power state of the current 30-min slot (ON when no data)."""

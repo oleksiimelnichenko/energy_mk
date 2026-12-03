@@ -16,6 +16,9 @@ DEFAULT_WARNING_INTERVALS = [30, 60]  # minutes before outage
 EVENT_OUTAGE_STARTED = f"{DOMAIN}_outage_started"
 EVENT_POWER_RESTORED = f"{DOMAIN}_power_restored"
 EVENT_OUTAGE_WARNING = f"{DOMAIN}_outage_warning"
+EVENT_SCHEDULE_CHANGED = f"{DOMAIN}_schedule_changed"
+
+STORAGE_VERSION = 1
 
 
 QUEUE_NAMES: dict[int, str] = {
